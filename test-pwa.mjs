@@ -1,0 +1,16 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+const root = new URL('./', import.meta.url);
+const manifest = JSON.parse(await readFile(new URL('manifest.webmanifest', root), 'utf8'));
+assert.equal(manifest.name, 'Plano de Chão');
+assert.equal(manifest.lang, 'pt-BR');
+assert.equal(manifest.display, 'standalone');
+assert.deepEqual(manifest.icons.map(x=>x.sizes), ['192x192','512x512']);
+const html=await readFile(new URL('index.html',root),'utf8');
+assert.match(html,/data-view="plantao"/);assert.match(html,/manifest.webmanifest/);
+const js=await readFile(new URL('app.js',root),'utf8');
+for(const marker of ['currentShiftId','add-route','add-task','save-log','copy-report','export-backup','import-file','toggle-check']) assert.match(js,new RegExp(marker));
+const sw=await readFile(new URL('sw.js',root),'utf8');
+assert.match(sw,/addEventListener\('install'/);assert.match(sw,/addEventListener\('activate'/);assert.match(sw,/addEventListener\('fetch'/);
+for(const file of ['styles.css','app.js','sw.js','icons/icon-192.svg','icons/icon-512.svg']) await readFile(new URL(file,root));
+console.log('PWA e fluxos principais: OK');
