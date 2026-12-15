@@ -1,4 +1,4 @@
-const CACHE_NAME = 'plano-de-chao-shell-v2';
+const CACHE_NAME = 'plano-de-chao-shell-v3';
 const APP_SHELL = ['./', './index.html', './styles.css', './app.js', './manifest.webmanifest', './icons/icon-192.svg', './icons/icon-512.svg'];
 
 self.addEventListener('install', (event) => {
