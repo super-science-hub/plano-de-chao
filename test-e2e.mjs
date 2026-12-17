@@ -1,0 +1,337 @@
+// Testes de ponta a ponta: abrem o app num navegador do tamanho do Moto G34 (360 x 780)
+// e usam as telas como o coordenador usa. Rodar com: npm run test:e2e
+import { createServer } from 'node:http';
+import { readFile } from 'node:fs/promises';
+import { extname, join, normalize } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+const { chromium } = createRequire(import.meta.url)('playwright');
+
+const root = fileURLToPath(new URL('.', import.meta.url));
+const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2', '.webmanifest': 'application/manifest+json' };
+const server = createServer(async (req, res) => {
+  let path = normalize(decodeURIComponent(new URL(req.url, 'http://x').pathname)).replace(/^(\.\.[/\\])+/, '');
+  if (path.endsWith('/')) path += 'index.html';
+  try {
+    const body = await readFile(join(root, path));
+    res.writeHead(200, { 'content-type': types[extname(path)] || 'application/octet-stream' }).end(body);
+  } catch { res.writeHead(404).end(); }
+});
+await new Promise(r => server.listen(0, '127.0.0.1', r));
+const url = `http://127.0.0.1:${server.address().port}/`;
+const browser = await chromium.launch();
+const KEY = 'plano-de-chao:data:v6';
+let failed = 0;
+
+// Cada teste começa num celular "novo", sem dados, com o tour fechado e um plantão aberto.
+async function fresh({ shift = true } = {}) {
+  const ctx = await browser.newContext({ viewport: { width: 360, height: 780 }, serviceWorkers: 'block' });
+  const page = await ctx.newPage();
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  await page.goto(url);
+  await page.locator('.modal [data-action="close"]').click();
+  if (shift) await page.locator('[data-action="start-shift"]').click();
+  return { ctx, page, errors };
+}
+const data = page => page.evaluate(k => JSON.parse(localStorage.getItem(k)), KEY);
+const nav = (page, v) => page.locator(`nav [data-view="${v}"]`).click();
+const more = async (page, v) => { await nav(page, 'mais'); await page.locator(`.quick[data-view="${v}"]`).click(); };
+
+// Arrasta a linha pela alça ≡, como o dedo faria: segura, desce aos poucos e solta.
+async function dragRow(page, row, by) {
+  const h = page.locator(row + ' .drag-h');
+  await h.evaluate(e => e.scrollIntoView({ block: 'center' }));
+  const b = await h.boundingBox(), step = (await page.locator(row).boundingBox()).height + 5;
+  await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2);
+  await page.mouse.down();
+  for (let k = 1; k <= 8; k++) await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2 + (by * step + Math.sign(by) * 12) * k / 8);
+  await page.mouse.up();
+}
+
+async function test(name, fn) {
+  const t = await fresh(fn.options);
+  try {
+    await fn(t.page);
+    assert.deepEqual(t.errors, [], 'Erros de JavaScript na tela');
+    console.log('  ok  ' + name);
+  } catch (e) {
+    failed++;
+    console.log('  FALHOU  ' + name + '\n        ' + String(e.message).split('\n')[0]);
+  } finally { await t.ctx.close(); }
+}
+
+console.log('Testes de uso (360 x 780):');
+
+await test('Abrir o plantão mostra a data, o Agora e o Resumo', async page => {
+  await page.locator('.hero h2').waitFor();
+  assert.equal(await page.locator('.now-tile').count(), 4);
+  assert.ok(await page.locator('text=Resumo da operação').isVisible());
+});
+
+await test('Marcar um item de rota avança a barra e fica salvo', async page => {
+  await nav(page, 'rotas');
+  const first = page.locator('.check[data-action="toggle-route"]').first();
+  const id = await first.getAttribute('data-id');
+  await first.click();
+  assert.equal(await page.locator('.progline small').first().textContent().then(t => t.startsWith('1/')), true);
+  const d = await data(page);
+  assert.ok(d.routes.find(r => r.id === id).checkedBy.includes(d.currentShiftId));
+});
+
+await test('Trocar de categoria nas Rotas pela caixa que abre', async page => {
+  await nav(page, 'rotas');
+  await page.locator('details.cat-pick summary').click();
+  const chip = page.locator('details.cat-pick .chip:not(.is-active)').first();
+  const name = await chip.textContent();
+  await chip.click();
+  assert.equal((await page.locator('details.cat-pick summary b').textContent()).trim(), name.trim());
+});
+
+await test('Limpar grava a rodada, zera os checks e dá para desfazer', async page => {
+  await nav(page, 'rotas');
+  await page.locator('.check[data-action="toggle-route"]').first().click();
+  await page.locator('[data-action="clear-rounds"]').click();
+  await page.locator('[data-action="confirm-clear"]').click();
+  assert.equal(await page.locator('.round-card').count(), 1);
+  assert.equal(await page.locator('.check[data-action="toggle-route"]:checked').count(), 0);
+  await page.locator('[data-action="undo"]').click();
+  assert.equal(await page.locator('.round-card').count(), 0);
+  assert.equal(await page.locator('.check[data-action="toggle-route"]:checked').count(), 1);
+});
+
+await test('Lançar: quantidade com + e digitada entram no lote', async page => {
+  await nav(page, 'lancamentos');
+  await page.locator('[data-action="pq-plus"]').first().click();
+  await page.locator('[data-pqi]').nth(1).fill('5');
+  await page.locator('[data-action="save-log"]').click();
+  const log = (await data(page)).logs[0];
+  assert.deepEqual(log.items.map(i => i.qty), [1, 5]);
+});
+
+await test('Editar categoria e salvar o mesmo nome não apaga nada', async page => {
+  await nav(page, 'lancamentos');
+  const before = Object.values((await data(page)).presets)[0].length;
+  await page.locator('details[data-edit="Editar lançamentos"] summary').click();
+  await page.locator('[data-action="edit-log-category"]').first().click();
+  await page.locator('[data-action="rename-category"]').click();
+  assert.equal(Object.values((await data(page)).presets)[0].length, before);
+});
+
+await test('Renomear item de rota pelo nome', async page => {
+  await nav(page, 'rotas');
+  await page.locator('[data-action="rename-item"]').first().click();
+  await page.locator('#modal-root input[name=name]').fill('Item renomeado no teste');
+  await page.locator('[data-action="save-rename"]').click();
+  assert.ok(await page.locator('text=Item renomeado no teste').isVisible());
+});
+
+await test('Excluir tarefa e desfazer', async page => {
+  await nav(page, 'tarefas');
+  const n = (await data(page)).tasks.length;
+  await page.locator('[data-action="task-notes"]').first().click();
+  await page.locator('[data-action="delete-task"]').click();
+  assert.equal((await data(page)).tasks.length, n - 1);
+  await page.locator('[data-action="undo"]').click();
+  assert.equal((await data(page)).tasks.length, n);
+});
+
+await test('Ordenar tarefas: descer a primeira e trocar a ordem das categorias', async page => {
+  await nav(page, 'tarefas');
+  const d0 = await data(page);
+  const of = c => d0.tasks.filter(t => !t.archived && (t.categories || []).includes(c)).map(t => t.id);
+  const cat = d0.taskCats.find(c => of(c).length >= 2);
+  assert.ok(cat, 'precisa de uma categoria com 2 tarefas');
+  await page.locator(`[data-action="task-filter"][data-filter="${cat}"]`).click();
+  const ids = of(cat);
+  await page.locator('.progline [data-action="order-toggle"]').click();
+  await dragRow(page, `.order-row[data-id="${ids[0]}"]`, 1);
+  let d = await data(page);
+  const now = d.tasks.filter(t => !t.archived && (t.categories || []).includes(cat)).map(t => t.id);
+  assert.deepEqual(now.slice(0, 2), [ids[1], ids[0]]);
+  const c0 = d.taskCats[0], c1 = d.taskCats[1];
+  await page.locator(`.order-row[data-cat="${c0}"] .drag-h`).focus();
+  await page.keyboard.press('ArrowDown');
+  d = await data(page);
+  assert.deepEqual(d.taskCats.slice(0, 2), [c1, c0]);
+  await page.locator('.order-box [data-action="order-toggle"]').click();
+  assert.equal(await page.locator('.compact-row b').first().textContent(), d.tasks.find(t => t.id === ids[1]).name);
+});
+
+await test('Dupla checagem: Categorias mostra as listas da Dupla', async page => {
+  await more(page, 'dupla');
+  const names = await page.locator('.category-manager .category-line span').allTextContents();
+  assert.deepEqual(names, (await data(page)).checkCats);
+});
+
+await test('Relatórios: abrir bloco, preencher e ver na prévia', async page => {
+  await more(page, 'relatorios');
+  await page.locator('details.rb-last summary').click();
+  await page.locator('details.rb-last [data-report-section]').check();
+  await page.locator('details.rb-last [data-report-key="MFY"]').fill('45');
+  assert.match(await page.locator('#report-preview').textContent(), /MFY: 45✅/);
+});
+
+await test('Restaurar backup com itens quebrados não trava o app', async page => {
+  await more(page, 'backup');
+  const file = { name: 'ruim.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify({ format: 'plano-de-chao-backup', data: { routes: [{ id: 'sem-nome' }, null, { id: 'bom', name: 'Rota do backup', categories: ['Cozinha'], checkedBy: [] }], presets: { __proto__: ['x'] } } })) };
+  await page.locator('#import-file').setInputFiles(file);
+  await page.waitForFunction(() => document.querySelector('#toast')?.textContent.includes('Backup restaurado'));
+  const ids = (await data(page)).routes.map(r => r.id);
+  assert.ok(ids.includes('bom') && !ids.includes('sem-nome'));
+  await nav(page, 'rotas');
+  await nav(page, 'plantao');
+});
+
+await test('Dados danificados ganham uma cópia antes de recomeçar', async page => {
+  await page.evaluate(k => localStorage.setItem(k, '{quebrado'), KEY);
+  await page.reload();
+  const copies = await page.evaluate(() => Object.keys(localStorage).filter(k => k.includes(':recuperar-')).map(k => localStorage.getItem(k)));
+  assert.deepEqual(copies, ['{quebrado']);
+}, );
+
+await test('Remover categoria de rota leva os itens dela e dá para desfazer', async page => {
+  page.on('dialog', d => d.accept());
+  await nav(page, 'rotas');
+  await page.locator('details[data-edit="Editar rotas"] summary').click();
+  const cat = await page.locator('[data-action="delete-category"][data-type="route"]').first().getAttribute('data-category');
+  const before = await data(page);
+  const only = before.routes.filter(r => r.categories.length === 1 && r.categories[0] === cat).length;
+  await page.locator('[data-action="delete-category"][data-type="route"]').first().click();
+  const after = await data(page);
+  assert.ok(!after.routeCats.includes(cat));
+  assert.equal(after.routes.length, before.routes.length - only);
+  assert.ok(after.routes.every(r => !r.categories.includes(cat)));
+  await page.locator('[data-action="undo"]').click();
+  assert.equal((await data(page)).routes.length, before.routes.length);
+});
+
+await test('Com animações ligadas, tocar em + ou marcar não repete a animação da tela', async page => {
+  const views = () => page.evaluate(() => document.getAnimations().filter(a => a.animationName === 'viewIn').length);
+  await nav(page, 'lancamentos');
+  await page.locator('details.edit-box > summary').first().click();
+  await page.waitForTimeout(700);
+  await page.locator('[data-action="pq-plus"]').first().click();
+  assert.equal(await views(), 0, 'a tela piscou ao tocar em +');
+  await nav(page, 'rotas');
+  await page.waitForTimeout(700);
+  await page.locator('#app .check').first().click();
+  assert.equal(await views(), 0, 'a tela piscou ao marcar');
+});
+
+await test('A área de toque para marcar tem 44 px e marca uma vez só', async page => {
+  for (const v of ['rotas', 'tarefas']) {
+    await nav(page, v);
+    const id = await page.locator('.compact-row .check').first().getAttribute('data-id');
+    const hit = page.locator(`.check-hit:has(.check[data-id="${id}"])`);
+    const box = await hit.boundingBox();
+    assert.ok(box.width >= 44 && box.height >= 44, `área ${box.width}x${box.height}`);
+    await page.mouse.click(box.x + 3, box.y + 3);
+    assert.equal(await page.locator(`.check[data-id="${id}"]`).isChecked(), true, v + ': marcar pela borda');
+    const b2 = await hit.boundingBox();
+    await page.mouse.click(b2.x + b2.width - 3, b2.y + b2.height - 3);
+    assert.equal(await page.locator(`.check[data-id="${id}"]`).isChecked(), false, v + ': desmarcar pela borda');
+  }
+});
+
+// Foto pequena de verdade (JPEG 1x1) para os testes de fotos.
+const JPEG = Buffer.from('/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=', 'base64');
+const addPhotos = async (page, n) => {
+  await more(page, 'fotos');
+  await page.locator('input.photo-capture').setInputFiles(Array.from({ length: n }, (_, i) => ({ name: `f${i}.jpg`, mimeType: 'image/jpeg', buffer: JPEG })));
+  await page.waitForFunction(k => (JSON.parse(localStorage.getItem(k)).photos || []).length >= 1, KEY);
+};
+const lastToast = page => page.locator('#toast').textContent();
+
+await test('Compartilhar: foto que sumiu do aparelho é avisada e não fica marcada como enviada', async page => {
+  await addPhotos(page, 2);
+  await page.evaluate(() => { navigator.canShare = () => true; navigator.share = async () => {}; });
+  const gone = (await data(page)).photos[0].id;
+  await page.evaluate(id => new Promise(r => { const q = indexedDB.open('plano-de-chao-fotos', 1); q.onsuccess = () => { const t = q.result.transaction('photos', 'readwrite'); t.objectStore('photos').delete(id); t.oncomplete = r; }; }), gone);
+  await page.locator('[data-action="fotos-share"]').click();
+  await page.waitForFunction(k => (JSON.parse(localStorage.getItem(k)).photos || []).some(p => p.sharedAt), KEY);
+  const ph = (await data(page)).photos;
+  assert.ok(!ph.find(p => p.id === gone).sharedAt, 'a foto que sumiu não pode ficar como enviada');
+  assert.match(await lastToast(page), /não encontrada/);
+});
+
+await test('Relatório: se o compartilhar falhar, o texto é copiado e avisa', async page => {
+  await page.evaluate(() => { navigator.share = async () => { throw new DOMException('x', 'NotAllowedError'); }; navigator.clipboard.writeText = async t => { window.__copied = t; }; });
+  await more(page, 'relatorios');
+  await page.locator('[data-action="share-report"]').click();
+  await page.waitForFunction(() => window.__copied);
+  assert.match(await lastToast(page), /copiado/i);
+});
+
+await test('Sem espaço para a foto: avisa e não enche os dados do app', async page => {
+  await page.evaluate(() => { IDBObjectStore.prototype.put = function () { throw new DOMException('cheio', 'QuotaExceededError'); }; });
+  await more(page, 'fotos');
+  await page.locator('input.photo-capture').setInputFiles([{ name: 'f.jpg', mimeType: 'image/jpeg', buffer: JPEG }]);
+  await page.locator('#toast', { hasText: /espaço/ }).waitFor();
+  const d = await data(page);
+  assert.ok(!(d.photos || []).some(p => p.data), 'foto não pode ir para os dados do app');
+});
+
+await test('Vibração: marcar e + vibram, e o botão em Configurações desliga', async page => {
+  await page.evaluate(() => { window.__v = []; Object.defineProperty(navigator, 'vibrate', { configurable: true, value: p => (window.__v.push(p), true) }); });
+  const v = () => page.evaluate(() => window.__v);
+  await nav(page, 'rotas');
+  const id = await page.locator('[data-action="toggle-route"]').first().getAttribute('data-id');
+  await page.locator(`[data-action="toggle-route"][data-id="${id}"]`).click();
+  assert.deepEqual(await v(), [60]);
+  await page.locator(`[data-action="toggle-route"][data-id="${id}"]`).click();
+  assert.deepEqual(await v(), [60], 'desmarcar não vibra');
+  await nav(page, 'lancamentos');
+  const plus = page.locator('[data-action="pq-plus"]').first();
+  await plus.click();
+  assert.deepEqual(await v(), [60, 30]);
+  await more(page, 'config');
+  await page.locator('[data-action="toggle-haptics"]').click();
+  assert.equal((await data(page)).settings.haptics, false);
+  await nav(page, 'lancamentos');
+  await page.locator('[data-action="pq-plus"]').first().click();
+  assert.deepEqual(await v(), [60, 30], 'desligado não vibra');
+  await more(page, 'config');
+  await page.locator('[data-action="test-haptics"]').click();
+  assert.deepEqual((await v()).at(-1), [200, 100, 200], 'testar vibra mesmo desligado');
+});
+
+await test('Lista completa: aparece "Tudo feito" com Foto e Compartilhar, e o Ordenar fica na barra', async page => {
+  await nav(page, 'rotas');
+  assert.equal(await page.locator('.progline [data-action="order-toggle"]').count(), 1);
+  assert.equal(await page.locator('.done-card').count(), 0);
+  const ids = await page.locator('[data-action="toggle-route"]').evaluateAll(l => l.map(e => e.dataset.id));
+  for (const id of ids) await page.locator(`[data-action="toggle-route"][data-id="${id}"]`).click();
+  await page.locator('.done-card').waitFor();
+  assert.match(await page.locator('.done-card b').textContent(), /Tudo feito/);
+  assert.equal(await page.locator('.done-card [data-action="share-photos"][data-context="Rotas"]').count(), 1);
+  await page.locator(`[data-action="toggle-route"][data-id="${ids[0]}"]`).click();
+  assert.equal(await page.locator('.done-card').count(), 0, 'some ao desmarcar');
+});
+
+await test('Ordenar arrastando: levar o 1º item da rota para 3º e voltar com o teclado', async page => {
+  await nav(page, 'rotas');
+  await page.locator('.progline [data-action="order-toggle"]').click();
+  const ids = await page.locator('.order-row[data-move="move-item"]').evaluateAll(l => l.map(e => e.dataset.id));
+  await dragRow(page, `.order-row[data-id="${ids[0]}"]`, 2);
+  let now = await page.locator('.order-row[data-move="move-item"]').evaluateAll(l => l.map(e => e.dataset.id));
+  assert.deepEqual(now.slice(0, 3), [ids[1], ids[2], ids[0]]);
+  const d = await data(page);
+  assert.ok(d.routes.findIndex(r => r.id === ids[0]) > d.routes.findIndex(r => r.id === ids[2]), 'ficou salvo');
+  await page.locator(`.order-row[data-id="${ids[0]}"] .drag-h`).focus();
+  await page.keyboard.press('ArrowUp');
+  await page.keyboard.press('ArrowUp');
+  now = await page.locator('.order-row[data-move="move-item"]').evaluateAll(l => l.map(e => e.dataset.id));
+  assert.deepEqual(now.slice(0, 3), ids.slice(0, 3));
+});
+
+await test('Todas as telas abrem sem erro', async page => {
+  for (const v of ['plantao', 'lancamentos', 'rotas', 'tarefas']) await nav(page, v);
+  for (const v of ['historico', 'checklist', 'dupla', 'fotos', 'backup', 'relatorios', 'config']) await more(page, v);
+});
+
+await browser.close();
+server.close();
+if (failed) { console.log(`\n${failed} teste(s) falharam.`); process.exit(1); }
+console.log('\nTestes de uso: OK');
